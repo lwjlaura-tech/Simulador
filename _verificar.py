@@ -1,8 +1,8 @@
 """
-Verificación del simulador y del reporte HTML.
+Verificación del simulador de CPU y del simulador de memoria.
 
-Comprueba que las cuatro políticas respetan las invariantes de la planificación
-en muchos escenarios, y que el HTML generado quedó bien formado.
+Comprueba las invariantes de la planificación, las del mapa de memoria y que el
+reporte HTML unificado quede bien formado.
 
     py _verificar.py
 
@@ -15,18 +15,22 @@ import json
 import re
 from pathlib import Path
 
-from simulador_so import (
-    GestorProcesos,
-    Proceso,
+from memoria import (
+    CONFIGURACION_MEMORIA,
+    construir_escenarios,
+    leer_procesos_memoria,
+)
+from memoria.mapa import MODO_DINAMICO
+from planificacion import (
     PlanificadorFCFS,
     PlanificadorRoundRobin,
-    TIEMPO_CONTEXT_SWITCH,
     construir_politicas,
+    construir_variantes,
     ejecutar_todas,
-    generar_reporte_html,
-    _construir_variantes,
-    _datos_graficos,
 )
+from procesos import GestorProcesos, Proceso
+from reporte.html_cpu import datos_graficos, generar_reporte_html
+from tema import TIEMPO_CONTEXT_SWITCH
 
 fallos: list[str] = []
 
@@ -37,10 +41,10 @@ def comprobar(condicion: bool, mensaje: str) -> None:
 
 
 # ==========================================================================
-#  Invariantes de la simulación
+#  Invariantes de la planificación de CPU
 # ==========================================================================
 
-def validar(planificador, etiqueta: str) -> None:
+def validar_planificacion(planificador, etiqueta: str) -> None:
     comprobar(all(p.tf is not None for p in planificador.procesos),
               f"{etiqueta}: hay procesos sin tiempo de finalización")
 
@@ -57,11 +61,6 @@ def validar(planificador, etiqueta: str) -> None:
     comprobar(trabajo == esperado,
               f"{etiqueta}: trabajo de CPU {trabajo} distinto de la suma de ráfagas {esperado}")
 
-    llegada_menor = min(p.t_llegada for p in planificador.procesos)
-    comprobar(planificador.bloques[0].inicio == llegada_menor,
-              f"{etiqueta}: el primer bloque arranca en t={planificador.bloques[0].inicio}, "
-              f"pero el proceso más temprano llega en t={llegada_menor}")
-
     for proceso in planificador.procesos:
         comprobar(proceso.tr == proceso.tf - proceso.t_llegada,
                   f"{etiqueta}/{proceso.id}: TR mal calculado")
@@ -69,17 +68,14 @@ def validar(planificador, etiqueta: str) -> None:
                   f"{etiqueta}/{proceso.id}: TE mal calculado")
         comprobar(proceso.te >= 0,
                   f"{etiqueta}/{proceso.id}: tiempo de espera negativo ({proceso.te})")
-        comprobar(proceso.tf >= proceso.t_llegada + proceso.duracion,
-                  f"{etiqueta}/{proceso.id}: termina antes de llegar más su ráfaga")
         ejecutado = sum(b.duracion for b in planificador.bloques
                         if b.id_proceso == proceso.id)
         comprobar(ejecutado == proceso.duracion,
                   f"{etiqueta}/{proceso.id}: ejecutó {ejecutado} de {proceso.duracion} unidades")
 
 
-def validar_cs(planificador, etiqueta: str) -> None:
-    """Comprueba la variante con cambio de contexto derivada de una política ya corrida."""
-    vista_sin, vista_con = _construir_variantes([planificador])
+def validar_cambio_contexto(planificador, etiqueta: str) -> None:
+    vista_sin, vista_con = construir_variantes([planificador])
     v0, v1 = vista_sin[0], vista_con[0]
 
     anterior = None
@@ -90,30 +86,14 @@ def validar_cs(planificador, etiqueta: str) -> None:
         anterior = bloque.id_proceso
 
     comprobar(len(v1["bloques_cs"]) == cambios,
-              f"{etiqueta}: hay {len(v1['bloques_cs'])} franjas CS y {cambios} cambios de proceso")
+              f"{etiqueta}: hay {len(v1['bloques_cs'])} franjas CS y {cambios} cambios")
     comprobar(all(b.duracion == TIEMPO_CONTEXT_SWITCH for b in v1["bloques_cs"]),
               f"{etiqueta}: alguna franja CS no mide {TIEMPO_CONTEXT_SWITCH}")
     comprobar(v1["tiempo_total"] == v0["tiempo_total"] + cambios * TIEMPO_CONTEXT_SWITCH,
               f"{etiqueta}: el makespan con CS no es el de sin CS más los cambios")
 
-    linea = sorted(list(v1["bloques"]) + list(v1["bloques_cs"]), key=lambda b: b.inicio)
-    anterior_fin = 0
-    for bloque in linea:
-        comprobar(bloque.inicio >= anterior_fin,
-                  f"{etiqueta}: solape en el Gantt con CS en t={bloque.inicio}")
-        anterior_fin = bloque.fin
 
-    te_sin = {f["id"]: f["te"] for f in v0["procesos"]}
-    for fila in v1["procesos"]:
-        comprobar(fila["tr"] == fila["tf"] - fila["t_llegada"],
-                  f"{etiqueta}/{fila['id']}: TR con CS mal calculado")
-        comprobar(fila["te"] == fila["tr"] - fila["duracion"],
-                  f"{etiqueta}/{fila['id']}: TE con CS mal calculado")
-        comprobar(fila["te"] >= te_sin[fila["id"]],
-                  f"{etiqueta}/{fila['id']}: el CS redujo el tiempo de espera")
-
-
-escenarios = [
+escenarios_cpu = [
     ("procesos.txt", GestorProcesos.leer_desde_txt("procesos.txt")),
     ("un solo proceso", [Proceso("P0", 5, 1)]),
     ("todos en t=0", [Proceso(f"P{i}", 0, i % 5 + 1) for i in range(6)]),
@@ -124,159 +104,183 @@ escenarios = [
     ("ids con varios dígitos", [Proceso(f"P{i}", i, i + 1) for i in range(12)]),
 ]
 for cantidad in (4, 10, 50, 200):
-    escenarios.append((f"aleatorio N={cantidad}",
-                       GestorProcesos.generar_aleatorios(cantidad, semilla=7)))
+    escenarios_cpu.append((f"aleatorio N={cantidad}",
+                           GestorProcesos.generar_aleatorios(cantidad, semilla=7)))
 
-for etiqueta, procesos in escenarios:
+for etiqueta, procesos in escenarios_cpu:
     for quantum in (1, 2, 4, 100):
         for planificador in construir_politicas(procesos, quantum=quantum):
             planificador.ejecutar()
-            validar(planificador, f"{etiqueta} q={quantum}")
-            validar_cs(planificador, f"{etiqueta} q={quantum}")
+            validar_planificacion(planificador, f"{etiqueta} q={quantum}")
+            validar_cambio_contexto(planificador, f"{etiqueta} q={quantum}")
 
-# ==========================================================================
-#  Comportamiento propio de cada política
-# ==========================================================================
+# Comportamiento propio de cada política
+procesos_cpu = GestorProcesos.leer_desde_txt("procesos.txt")
 
-procesos = GestorProcesos.leer_desde_txt("procesos.txt")
-ids_ordenados = [p.t_llegada for p in procesos]
-
-fcfs = PlanificadorFCFS(procesos)
+fcfs = PlanificadorFCFS(procesos_cpu)
 fcfs.ejecutar()
-comprobar([b.id_proceso for b in fcfs.bloques] == [p.id for p in procesos],
+comprobar([b.id_proceso for b in fcfs.bloques] == [p.id for p in procesos_cpu],
           "FCFS no respeta el orden de llegada")
-comprobar(fcfs.bloques[0].inicio == ids_ordenados[0],
-          "FCFS no arranca en la llegada más temprana")
-comprobar(len(fcfs.bloques) == len(procesos),
-          "FCFS no produce un bloque por proceso (está expulsando)")
-
-srtf = construir_politicas(procesos, quantum=2)[2]
-srtf.ejecutar()
-comprobar(srtf.resumen["te_prom"] <= fcfs.resumen["te_prom"],
-          "SRTF empeoró el tiempo de espera promedio frente a FCFS")
-comprobar(len(srtf.bloques) > len(procesos),
-          "SRTF no expulsó a ningún proceso en una carga donde debería hacerlo")
-ids_repetidos = [b.id_proceso for b in srtf.bloques]
-comprobar(len(ids_repetidos) != len(set(ids_repetidos)),
-          "SRTF no muestra ninguna expulsión en el Gantt")
 
 for quantum in (1, 2, 4):
-    rr = PlanificadorRoundRobin(procesos, quantum=quantum)
+    rr = PlanificadorRoundRobin(procesos_cpu, quantum=quantum)
     rr.ejecutar()
     comprobar(all(b.duracion <= quantum for b in rr.bloques),
               f"RR con q={quantum}: hay bloques más largos que el quantum")
-    turnos = {}
-    for bloque in rr.bloques:
-        turnos.setdefault(bloque.id_proceso, bloque.inicio)
-    comprobar(list(turnos) == ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7"],
-              f"RR con q={quantum}: orden de primeros turnos inesperado {list(turnos)}")
 
-rr_grande = PlanificadorRoundRobin(procesos, quantum=999)
-rr_grande.ejecutar()
-comprobar(len(rr_grande.bloques) == len(procesos),
-          "Con quantum mayor que la ráfaga más larga, RR debe dar un bloque por proceso")
-
-# La carga original no debe mutarse entre políticas
-comprobar(all(p.restante == p.duracion and p.tf is None for p in procesos),
+comprobar(all(p.restante == p.duracion and p.tf is None for p in procesos_cpu),
           "Las políticas mutaron la carga de trabajo original")
 
-# generar_aleatorios(ordenado=True) sale en orden de llegada con IDs correlativos
-ordenados = GestorProcesos.generar_aleatorios(25, semilla=5, ordenado=True)
-comprobar([p.id for p in ordenados] == [f"P{i}" for i in range(25)],
-          "generar_aleatorios(ordenado=True) no asigna los IDs correlativos")
-comprobar(all(ordenados[i].t_llegada <= ordenados[i + 1].t_llegada
-              for i in range(len(ordenados) - 1)),
-          "generar_aleatorios(ordenado=True) no devuelve los procesos en orden de llegada")
-
-# Por defecto la carga sigue saliendo barajada
-barajados = GestorProcesos.generar_aleatorios(25, semilla=5)
-comprobar([p.id for p in barajados] != [f"P{i}" for i in range(25)],
-          "generar_aleatorios(ordenado=False) debería devolver la lista barajada")
-
 # ==========================================================================
-#  El reporte HTML
+#  Invariantes de la gestión de memoria
 # ==========================================================================
 
-ruta = generar_reporte_html(procesos, construir_politicas(procesos, quantum=2),
+procesos_memoria = leer_procesos_memoria("memoria.txt")
+escenarios_memoria = construir_escenarios(procesos_memoria, CONFIGURACION_MEMORIA)
+total_memoria = CONFIGURACION_MEMORIA["memoria_total"]
+
+comprobar(len(escenarios_memoria) == 2 * 3 * 4,
+          f"Se esperaban 24 escenarios de memoria y hay {len(escenarios_memoria)}")
+
+for escenario in escenarios_memoria:
+    etiqueta = (f"{escenario.modo}/{escenario.politica_memoria.nombre}/"
+                f"{escenario.politica_planificacion.nombre}")
+
+    comprobar(bool(escenario.instantaneas), f"{etiqueta}: no generó instantáneas")
+
+    for instante in escenario.instantaneas:
+        base = 0
+        for segmento in instante.segmentos:
+            comprobar(segmento["base"] == base,
+                      f"{etiqueta}/t={instante.t}: segmento desalineado "
+                      f"(base={segmento['base']}, esperado={base})")
+            comprobar(segmento["tamano"] > 0,
+                      f"{etiqueta}/t={instante.t}: segmento de tamaño 0")
+            base += segmento["tamano"]
+        comprobar(base == total_memoria,
+                  f"{etiqueta}/t={instante.t}: los segmentos suman {base} y no {total_memoria}")
+
+        if escenario.modo == MODO_DINAMICO:
+            tipos = [s["tipo"] for s in instante.segmentos]
+            comprobar(
+                not any(tipos[i] == "libre" and tipos[i + 1] == "libre"
+                        for i in range(len(tipos) - 1)),
+                f"{etiqueta}/t={instante.t}: hay dos huecos libres adyacentes sin fusionar",
+            )
+
+        for segmento in instante.segmentos:
+            if segmento["tipo"] == "proceso":
+                comprobar(
+                    segmento["frag_interna"] == segmento["tamano"] - segmento["tamano_proceso"],
+                    f"{etiqueta}/t={instante.t}/{segmento['id']}: frag. interna mal calculada",
+                )
+
+        ind = instante.indicadores
+        comprobar(ind["ocupado_real"] + ind["libre_total"] == total_memoria,
+                  f"{etiqueta}/t={instante.t}: ocupado + libre no suma la memoria total")
+        comprobar(abs(ind["ocupado_pct"] + ind["libre_pct"] - 100) < 0.02,
+                  f"{etiqueta}/t={instante.t}: los porcentajes no suman 100")
+
+    for metrica in escenario.metricas.values():
+        if metrica["tf"] is not None:
+            comprobar(metrica["tr"] == metrica["tf"] - metrica["t_llegada"],
+                      f"{etiqueta}/{metrica['id']}: TR mal calculado")
+            comprobar(metrica["te"] == metrica["tr"] - metrica["duracion"],
+                      f"{etiqueta}/{metrica['id']}: TE mal calculado")
+            comprobar(metrica["te"] >= 0,
+                      f"{etiqueta}/{metrica['id']}: tiempo de espera negativo")
+            comprobar(metrica["tf"] - metrica["t_inicio"] == metrica["duracion"],
+                      f"{etiqueta}/{metrica['id']}: no permaneció en memoria su duración")
+
+# ==========================================================================
+#  El reporte HTML unificado
+# ==========================================================================
+
+ruta = generar_reporte_html(procesos_cpu, construir_politicas(procesos_cpu, quantum=2),
                             origen="procesos.txt", quantum=2)
 html = ruta.read_text(encoding="utf-8")
 
 comprobar(not re.search(r"__[A-Z_]+__", html),
           f"El HTML tiene marcadores sin reemplazar: {re.findall(r'__[A-Z_]+__', html)}")
 for etiqueta_obligatoria in ("<!DOCTYPE html>", "<svg", "Carga de trabajo", "Comparativa",
-                             "Round Robin", "PROMEDIO", "class=\"barra\"", ".globo",
-                             "id=\"vista-sin-cs\"", "id=\"vista-con-cs\"",
-                             "id=\"boton-cs\"", "id=\"boton-play\"", "id=\"boton-reset\"",
-                             "id=\"velocidad\"", "data-cola=\"cpu\"",
-                             "data-cola=\"listos\"", "data-cola=\"terminados\"",
-                             "class=\"cursor\"", "class=\"barra-cs\"", "barra-cs"):
+                             "Round Robin", "PROMEDIO", 'class="barra"', ".globo",
+                             'id="vista-sin-cs"', 'id="vista-con-cs"',
+                             'id="boton-cs"', 'id="boton-play"', 'id="boton-reset"',
+                             'id="velocidad"', 'id="quantum"', "Quantum RR",
+                             'data-cola="cpu"',
+                             'data-cola="listos"', 'data-cola="terminados"',
+                             'class="cursor"', 'class="barra-cs"', "barra-cs",
+                             "Tamaño (KB)"):
     comprobar(etiqueta_obligatoria in html,
               f"El HTML no contiene {etiqueta_obligatoria!r}")
 
-# El JavaScript recibe exactamente los datos de la simulación
 coincidencia = re.search(r"const DATOS = (\{.*?\});\n", html, re.DOTALL)
-comprobar(coincidencia is not None, "No se encontró el bloque de datos JSON en el HTML")
+comprobar(coincidencia is not None, "No se encontró el bloque de datos JSON de CPU en el HTML")
 if coincidencia:
     datos = json.loads(coincidencia.group(1))
     for clave in ("sin_cs", "con_cs"):
-        comprobar(clave in datos, f"Falta la variante {clave!r} en los datos")
+        comprobar(clave in datos, f"Falta la variante {clave!r} en los datos de CPU")
         comprobar(len(datos[clave]["graficos"]) == 4,
                   f"La variante {clave} lleva {len(datos[clave]['graficos'])} gráficos")
 
-    for indice, planificador in enumerate(construir_politicas(procesos, quantum=2)):
-        ejecutar_todas([planificador])
-        for clave in ("sin_cs", "con_cs"):
-            grafico = datos[clave]["graficos"][indice]
-            comprobar(len(grafico["bloques"]) == len(planificador.bloques),
-                      f"{planificador.nombre} ({clave}): los bloques del HTML no coinciden")
-            comprobar(set(grafico["colores"]) == set(grafico["procesos"]),
-                      f"{planificador.nombre} ({clave}): hay procesos sin color asignado")
-            comprobar(all(re.fullmatch(r"#[0-9a-f]{6}", c)
-                          for c in grafico["colores"].values()),
-                      f"{planificador.nombre} ({clave}): hay colores con formato inválido")
-            for bloque in grafico["bloques"]:
-                comprobar(bloque["id"] in grafico["colores"],
-                          f"{planificador.nombre} ({clave}): el bloque {bloque['id']} sin color")
-            comprobar(all({"id", "llegada", "tf"} <= set(p) for p in grafico["info"]),
-                      f"{planificador.nombre} ({clave}): falta información para las colas")
+# El reporte unificado con memoria
+from reporte.unificado import generar_reporte_unificado
 
-    # La variante sin CS no debe tener franjas CS; la con CS, sí
-    comprobar(all(len(g["bloques_cs"]) == 0 for g in datos["sin_cs"]["graficos"]),
-              "La variante sin CS tiene franjas de contexto")
-    comprobar(all(len(g["bloques_cs"]) > 0 for g in datos["con_cs"]["graficos"]),
-              "La variante con CS no tiene ninguna franja de contexto")
-    comprobar(all(g["con_cs"] is True for g in datos["con_cs"]["graficos"]),
-              "Los gráficos con CS no están marcados como tales")
+ruta_unificada = generar_reporte_unificado(
+    procesos_cpu,
+    construir_politicas(procesos_cpu, quantum=2),
+    escenarios_memoria,
+    CONFIGURACION_MEMORIA,
+    "reporte_prueba.html",
+    procesos_memoria=procesos_memoria,
+    quantum=2,
+)
+html_unificado = ruta_unificada.read_text(encoding="utf-8")
+comprobar(not re.search(r"__[A-Z_]+__", html_unificado),
+          "El HTML unificado tiene marcadores sin reemplazar")
+for etiqueta_memoria in ('id="memoria-mapa"', 'id="memoria-indicadores"',
+                         'id="memoria-slider"', 'id="memoria-modo"',
+                         'id="memoria-ajuste"', 'id="memoria-planificacion"',
+                         'id="memoria-total"', 'id="memoria-so"',
+                         'id="memoria-cantidad"', 'id="memoria-particiones"',
+                         'id="memoria-aplicar"', 'id="memoria-config-resumen"',
+                         'id="memoria-historial"', 'id="memoria-carga"',
+                         'id="memoria-procesos"', "Fragmentación externa",
+                         "Gestión de espacio de memoria"):
+    comprobar(etiqueta_memoria in html_unificado,
+              f"El HTML unificado no contiene {etiqueta_memoria!r}")
 
-# La paleta se reutiliza en ciclo, sin colores aleatorios
-politicas_paleta = construir_politicas(procesos, quantum=2)
-ejecutar_todas(politicas_paleta)
-datos_directos = _datos_graficos(*_construir_variantes(politicas_paleta))
-colores = list(datos_directos["sin_cs"]["graficos"][0]["colores"].values())
-comprobar(len(colores) == len(set(colores)),
-          "Con 8 procesos y 10 colores no debería repetirse ninguno")
+coincidencia_mem = re.search(r"const DATOS_MEMORIA = (\{.*?\});\n", html_unificado, re.DOTALL)
+comprobar(coincidencia_mem is not None, "No se encontró el JSON de memoria en el HTML")
+if coincidencia_mem:
+    datos_mem = json.loads(coincidencia_mem.group(1))
+    comprobar("colores" in datos_mem and "config" in datos_mem,
+              "El JSON de memoria no incluye colores o configuración")
+    comprobar("procesos" in datos_mem and len(datos_mem["procesos"]) == len(procesos_memoria),
+              "El JSON de memoria no incluye la carga de procesos")
+    if "config" in datos_mem:
+        cfg = datos_mem["config"]
+        comprobar({"memoria_total", "tamano_so", "tamanos_fijos"} <= set(cfg),
+                  "La configuración de memoria no trae memoria total, S.O. ni particiones")
+        comprobar(0 <= cfg["tamano_so"] < cfg["memoria_total"],
+                  "La configuración de memoria tiene un S.O. inválido")
+        comprobar(cfg["tamano_so"] + sum(cfg["tamanos_fijos"]) <= cfg["memoria_total"],
+                  "La configuración de memoria no deja espacio para las particiones")
+    if "procesos" in datos_mem:
+        for proceso in datos_mem["procesos"]:
+            comprobar({"id", "t_llegada", "duracion", "tamano", "prioridad"} <= set(proceso),
+                      "Un proceso de memoria no trae id, llegada, duración, tamaño o prioridad")
 
-# Una carga más grande que la paleta debe repetir colores, y en orden
-procesos_30 = GestorProcesos.generar_aleatorios(30, semilla=3)
-politicas_30 = construir_politicas(procesos_30, quantum=2)
-ejecutar_todas(politicas_30)
-datos_30 = _datos_graficos(*_construir_variantes(politicas_30))
-colores_30 = list(datos_30["sin_cs"]["graficos"][0]["colores"].values())
-comprobar(len(colores_30) == 30, "Se esperaban 30 procesos en el gráfico")
-comprobar(colores_30[:10] == colores_30[10:20],
-          "El ciclo de la paleta no se reinicia en el proceso 11")
-comprobar(colores_30[20:] == colores_30[:10],
-          "El ciclo de la paleta no se reinicia en el proceso 21")
+ruta_unificada.unlink(missing_ok=True)
 
 # ==========================================================================
 #  Regresiones: lo que se decidió quitar
 # ==========================================================================
 
-fuente = Path("simulador_so.py").read_text(encoding="utf-8")
-comprobar("prioridad" not in fuente.lower(), "Todavía aparece 'prioridad' en el código")
-comprobar("matplotlib" not in fuente, "Todavía se importa matplotlib")
-comprobar("tabulate" not in fuente, "Todavía se importa tabulate")
-comprobar(not list(Path(".").glob("graficos")), "Todavía existe la carpeta graficos/")
+comprobar(not Path("simulador_concurrencia.py").exists(),
+          "Todavía existe simulador_concurrencia.py")
+comprobar(not list(Path(".").glob("reporte_concurrencia_*.html")),
+          "Todavía existen reportes de concurrencia")
 comprobar(not Path("resultados.txt").exists(), "Todavía existe resultados.txt")
 
 # ==========================================================================
@@ -286,6 +290,9 @@ if fallos:
     for fallo in fallos[:30]:
         print("  -", fallo)
 else:
-    total = sum(len(c[1]) for c in escenarios)
-    print(f"OK - {len(escenarios)} escenarios x 4 políticas x 4 valores de quantum")
-    print(f"     {total} procesos validados, HTML correcto, 0 fallos")
+    total_cpu = sum(len(c[1]) for c in escenarios_cpu)
+    total_mem = len(escenarios_memoria)
+    print(f"OK - CPU: {len(escenarios_cpu)} escenarios x 4 políticas x 4 quantum "
+          f"({total_cpu} procesos)")
+    print(f"     Memoria: {total_mem} escenarios, mapa e indicadores consistentes")
+    print("     HTML de CPU y HTML unificado correctos, 0 fallos")

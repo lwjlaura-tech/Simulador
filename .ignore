@@ -1,0 +1,18 @@
+# Salida generada pesada
+reporte.html
+
+# Módulo de CPU terminado (congelado)
+planificacion/
+reporte/estilos_cpu.py
+reporte/motor_cpu.py
+reporte/script_cpu.py
+reporte/html_cpu.py
+
+# Cargas de CPU y documentación larga
+procesos.txt
+proceso*.txt
+gestion de memoria.md
+
+# Caché Python
+__pycache__/
+*.pyc
